@@ -632,3 +632,247 @@ dataRouter.get("/meta", async (_req: AuthRequest, res: Response) => {
     res.status(500).json({ error: "Error al obtener meta" });
   }
 });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Cobranzas (solo lectura sobre cc_composicion + facturas).
+// Días y vencimientos se calculan contra la FECHA DE CORTE (día de la última carga
+// de Composición, hora Argentina), no contra NOW(): los datos son un export.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const COBRANZAS_CORTE_SQL = `COALESCE(
+  (SELECT ((value->>'timestamp')::timestamptz AT TIME ZONE 'America/Argentina/Buenos_Aires')::date
+     FROM etl_meta WHERE key = 'composicion_ultima_actualizacion'),
+  (SELECT updated_at::date FROM etl_meta WHERE key = 'composicion_ultima_actualizacion'),
+  CURRENT_DATE
+)`;
+
+/** Mismo scoping que /cc-composicion: restricciones del usuario + filtros globales cc/dv/cliente. */
+function buildCobranzasCompWhere(query: Record<string, any>, r: Restricciones): { conditions: string[]; params: any[] } {
+  const conditions: string[] = [];
+  const params: any[] = [];
+
+  if (r.cc.length) { params.push(r.cc); conditions.push(`cliente IN (SELECT DISTINCT cliente FROM facturas WHERE linea_negocio = ANY($${params.length}))`) }
+  if (r.dv.length) { params.push(r.dv); conditions.push(`cliente IN (SELECT DISTINCT cliente FROM facturas WHERE dim_valor = ANY($${params.length}))`) }
+  if (r.empresas.length) { params.push(r.empresas); conditions.push(`cliente IN (SELECT DISTINCT cliente FROM facturas WHERE ${EMPRESA_CANON_SQL} = ANY($${params.length}::text[]))`) }
+  if (r.clientes.length) { params.push(r.clientes); conditions.push(`cliente = ANY($${params.length}::text[])`) }
+
+  const { cc_incluir, cc_excluir, dv_incluir, dv_excluir, cliente_incluir, cliente_excluir } = query;
+  if (cc_incluir) {
+    params.push((cc_incluir as string).split(","));
+    conditions.push(`cliente IN (SELECT DISTINCT cliente FROM facturas WHERE linea_negocio = ANY($${params.length}))`);
+  }
+  if (cc_excluir) {
+    params.push((cc_excluir as string).split(","));
+    conditions.push(`cliente NOT IN (SELECT DISTINCT cliente FROM facturas WHERE linea_negocio = ANY($${params.length}))`);
+  }
+  if (dv_incluir) {
+    params.push((dv_incluir as string).split(","));
+    conditions.push(`cliente IN (SELECT DISTINCT cliente FROM facturas WHERE dim_valor = ANY($${params.length}))`);
+  }
+  if (dv_excluir) {
+    params.push((dv_excluir as string).split(","));
+    conditions.push(`cliente NOT IN (SELECT DISTINCT cliente FROM facturas WHERE dim_valor = ANY($${params.length}))`);
+  }
+  if (cliente_incluir) {
+    params.push((cliente_incluir as string).split(","));
+    conditions.push(`cliente = ANY($${params.length}::text[])`);
+  }
+  if (cliente_excluir) {
+    params.push((cliente_excluir as string).split(","));
+    conditions.push(`cliente != ALL($${params.length}::text[])`);
+  }
+  return { conditions, params };
+}
+
+/**
+ * CTEs "corte", "items" e "items_t": cada comprobante abierto con días de mora recalculados a la
+ * fecha de corte. dias > 0 = vencido; dias_a_vencer >= 0 = por vencer (NULL si no hay vencimiento).
+ */
+function cobranzasItemsCte(where: string): string {
+  return `
+    corte AS (SELECT ${COBRANZAS_CORTE_SQL} AS fecha),
+    items AS (
+      SELECT
+        c.cliente, c.centro_costo, c.documento_ref, c.fecha_emision_comp, c.venc_comp,
+        c.saldo_abierto::numeric AS saldo,
+        CASE WHEN c.venc_comp IS NOT NULL THEN GREATEST((SELECT fecha FROM corte) - c.venc_comp, 0)
+             ELSE COALESCE(c.dias_vencido_item, 0) END AS dias,
+        CASE WHEN c.venc_comp IS NOT NULL AND c.venc_comp >= (SELECT fecha FROM corte)
+             THEN c.venc_comp - (SELECT fecha FROM corte) ELSE NULL END AS dias_a_vencer
+      FROM cc_composicion c
+      ${where}
+    ),
+    items_t AS (
+      SELECT *,
+        CASE WHEN dias <= 0 THEN 'Al día'
+             WHEN dias <= 30 THEN '1–30 días'
+             WHEN dias <= 60 THEN '31–60 días'
+             WHEN dias <= 90 THEN '61–90 días'
+             ELSE '+90 días' END AS tramo
+      FROM items
+    )`;
+}
+
+/**
+ * GET /data/cobranzas-resumen
+ * Params (opcionales, mismos que /cc-composicion): cc_incluir, cc_excluir, dv_incluir, dv_excluir,
+ * cliente_incluir, cliente_excluir. No usa fecha_desde/fecha_hasta (la cartera es una foto al corte).
+ */
+dataRouter.get("/cobranzas-resumen", async (req: AuthRequest, res: Response) => {
+  try {
+    const db = getPool();
+    const r = req.user!.restricciones;
+    const { conditions, params } = buildCobranzasCompWhere(req.query as any, r);
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+    const cte = `WITH ${cobranzasItemsCte(where)}`;
+
+    // Facturación neta de los 90 días previos al corte, con el mismo scoping que el resto de facturas.
+    const { fecha_desde: _fd, fecha_hasta: _fh, ...factQuery } = req.query as Record<string, any>;
+    const fact = buildFacturasWhere(
+      factQuery,
+      [`fecha > (${COBRANZAS_CORTE_SQL}) - 90`, `fecha <= (${COBRANZAS_CORTE_SQL})`],
+      r
+    );
+
+    const [corteRes, kpiRes, agingRes, semanaRes, clientesRes, factRes] = await Promise.all([
+      db.query(`SELECT TO_CHAR(${COBRANZAS_CORTE_SQL}, 'YYYY-MM-DD') AS fecha,
+                       EXISTS (SELECT 1 FROM etl_meta WHERE key = 'composicion_ultima_actualizacion') AS tiene_meta`),
+      db.query(`${cte}
+        SELECT
+          COALESCE(SUM(saldo), 0) AS deuda_total,
+          COALESCE(SUM(CASE WHEN dias > 0 THEN saldo ELSE 0 END), 0) AS deuda_vencida,
+          COALESCE(SUM(CASE WHEN dias > 90 THEN saldo ELSE 0 END), 0) AS deuda_90,
+          COUNT(DISTINCT cliente) AS clientes,
+          COUNT(DISTINCT CASE WHEN dias > 0 THEN cliente END) AS clientes_vencidos,
+          COUNT(*) AS comprobantes,
+          COALESCE(SUM(CASE WHEN dias_a_vencer BETWEEN 0 AND 7 THEN saldo ELSE 0 END), 0) AS vence_7,
+          COALESCE(SUM(CASE WHEN dias_a_vencer BETWEEN 0 AND 15 THEN saldo ELSE 0 END), 0) AS vence_15,
+          COALESCE(SUM(CASE WHEN dias_a_vencer BETWEEN 0 AND 30 THEN saldo ELSE 0 END), 0) AS vence_30,
+          COALESCE(SUM(CASE WHEN dias > 0 THEN saldo * dias ELSE 0 END) / NULLIF(SUM(CASE WHEN dias > 0 THEN saldo ELSE 0 END), 0), 0) AS dias_promedio_mora
+        FROM items_t`, params),
+      db.query(`${cte}
+        SELECT tramo, COUNT(DISTINCT cliente) AS clientes, COUNT(*) AS comprobantes, SUM(saldo) AS total
+        FROM items_t GROUP BY tramo`, params),
+      db.query(`${cte}
+        SELECT
+          CASE WHEN dias > 0 THEN -1
+               WHEN dias_a_vencer IS NULL THEN -2
+               WHEN dias_a_vencer >= 84 THEN 12
+               ELSE FLOOR(dias_a_vencer / 7)::int END AS semana,
+          COUNT(*) AS comprobantes, SUM(saldo) AS total
+        FROM items_t GROUP BY 1 ORDER BY 1`, params),
+      db.query(`${cte}
+        SELECT
+          cliente,
+          SUM(saldo) AS total,
+          SUM(CASE WHEN dias > 0 THEN saldo ELSE 0 END) AS vencido,
+          SUM(CASE WHEN tramo = 'Al día' THEN saldo ELSE 0 END) AS t_al_dia,
+          SUM(CASE WHEN tramo = '1–30 días' THEN saldo ELSE 0 END) AS t_1_30,
+          SUM(CASE WHEN tramo = '31–60 días' THEN saldo ELSE 0 END) AS t_31_60,
+          SUM(CASE WHEN tramo = '61–90 días' THEN saldo ELSE 0 END) AS t_61_90,
+          SUM(CASE WHEN tramo = '+90 días' THEN saldo ELSE 0 END) AS t_90,
+          SUM(CASE WHEN dias_a_vencer BETWEEN 0 AND 7 THEN saldo ELSE 0 END) AS vence_7,
+          SUM(CASE WHEN dias_a_vencer BETWEEN 0 AND 15 THEN saldo ELSE 0 END) AS vence_15,
+          SUM(CASE WHEN dias_a_vencer BETWEEN 0 AND 30 THEN saldo ELSE 0 END) AS vence_30,
+          TO_CHAR(MIN(CASE WHEN dias_a_vencer IS NOT NULL THEN venc_comp END), 'YYYY-MM-DD') AS proximo_venc,
+          MAX(dias) AS dias_max,
+          COUNT(*) AS comprobantes
+        FROM items_t
+        GROUP BY cliente
+        ORDER BY total DESC`, params),
+      db.query(`
+        SELECT COALESCE(SUM(CASE WHEN NOT es_nota_credito THEN monto_total_ars ELSE -monto_total_ars END), 0) AS facturado_90d
+        FROM facturas ${fact.where}`, fact.params),
+    ]);
+
+    const k = kpiRes.rows[0];
+    const n = (v: unknown) => parseFloat(String(v ?? "0")) || 0;
+    const deuda_total = n(k.deuda_total);
+    const facturado_90d = n(factRes.rows[0].facturado_90d);
+    const dso = facturado_90d > 0 && deuda_total > 0 ? (deuda_total / facturado_90d) * 90 : null;
+
+    res.json({
+      fecha_corte: corteRes.rows[0].fecha,
+      tiene_carga: !!corteRes.rows[0].tiene_meta,
+      kpis: {
+        deuda_total,
+        deuda_vencida: n(k.deuda_vencida),
+        deuda_90: n(k.deuda_90),
+        pct_vencido: deuda_total > 0 ? (n(k.deuda_vencida) / deuda_total) * 100 : 0,
+        clientes: parseInt(k.clientes, 10) || 0,
+        clientes_vencidos: parseInt(k.clientes_vencidos, 10) || 0,
+        comprobantes: parseInt(k.comprobantes, 10) || 0,
+        vence_7: n(k.vence_7),
+        vence_15: n(k.vence_15),
+        vence_30: n(k.vence_30),
+        dias_promedio_mora: n(k.dias_promedio_mora),
+        facturado_90d,
+        dso,
+      },
+      aging: agingRes.rows.map((a) => ({
+        tramo: a.tramo,
+        total: n(a.total),
+        clientes: parseInt(a.clientes, 10) || 0,
+        comprobantes: parseInt(a.comprobantes, 10) || 0,
+      })),
+      proyeccion: semanaRes.rows.map((s) => ({
+        semana: parseInt(s.semana, 10),
+        total: n(s.total),
+        comprobantes: parseInt(s.comprobantes, 10) || 0,
+      })),
+      clientes: clientesRes.rows.map((c) => ({
+        cliente: c.cliente,
+        total: n(c.total),
+        vencido: n(c.vencido),
+        tramos: {
+          "Al día": n(c.t_al_dia),
+          "1–30 días": n(c.t_1_30),
+          "31–60 días": n(c.t_31_60),
+          "61–90 días": n(c.t_61_90),
+          "+90 días": n(c.t_90),
+        },
+        vence_7: n(c.vence_7),
+        vence_15: n(c.vence_15),
+        vence_30: n(c.vence_30),
+        proximo_venc: c.proximo_venc,
+        dias_max: parseInt(c.dias_max, 10) || 0,
+        comprobantes: parseInt(c.comprobantes, 10) || 0,
+      })),
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Error al obtener resumen de cobranzas" });
+  }
+});
+
+/**
+ * GET /data/cobranzas-cliente?cliente=...
+ * Comprobantes abiertos de un cliente con días recalculados al corte. Mismo scoping que /cc-composicion.
+ */
+dataRouter.get("/cobranzas-cliente", async (req: AuthRequest, res: Response) => {
+  const cliente = String(req.query.cliente ?? "").trim();
+  if (!cliente) { res.status(400).json({ error: "Falta el parámetro cliente" }); return; }
+  try {
+    const db = getPool();
+    const { conditions, params } = buildCobranzasCompWhere(req.query as any, req.user!.restricciones);
+    params.push(cliente);
+    conditions.push(`cliente = $${params.length}`);
+    const where = `WHERE ${conditions.join(" AND ")}`;
+    const { rows } = await db.query(`WITH ${cobranzasItemsCte(where)}
+      SELECT documento_ref, centro_costo,
+             TO_CHAR(fecha_emision_comp, 'YYYY-MM-DD') AS fecha_emision,
+             TO_CHAR(venc_comp, 'YYYY-MM-DD') AS vencimiento,
+             saldo, dias, dias_a_vencer, tramo
+      FROM items_t
+      ORDER BY dias DESC, venc_comp NULLS LAST, saldo DESC`, params);
+    res.json(rows.map((x) => ({
+      ...x,
+      saldo: parseFloat(x.saldo) || 0,
+      dias: parseInt(x.dias, 10) || 0,
+      dias_a_vencer: x.dias_a_vencer == null ? null : parseInt(x.dias_a_vencer, 10),
+    })));
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Error al obtener comprobantes del cliente" });
+  }
+});

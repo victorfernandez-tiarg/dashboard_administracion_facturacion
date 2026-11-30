@@ -2,12 +2,47 @@
 @tailwind components;
 @tailwind utilities;
 
-body {
-  font-family: "Inter", "Segoe UI", Arial, sans-serif;
-  background-color: #f8fafc;
-  color: #0f172a;
+@layer base {
+  html {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+  body {
+    font-family: "Inter", "Segoe UI", system-ui, Arial, sans-serif;
+    font-feature-settings: "cv11", "ss01";
+    background-color: #f6f8fb;
+    color: #0f172a;
+  }
+  /* Cifras alineadas en tablas y KPIs */
+  table, .num, input[type="month"], input[type="number"] {
+    font-variant-numeric: tabular-nums;
+  }
+  /* Foco visible sólo con teclado */
+  :focus { outline: none; }
+  :focus-visible {
+    outline: 2px solid #6366f1;
+    outline-offset: 2px;
+    border-radius: 6px;
+  }
+  ::selection { background: #e0e7ff; color: #1e1b4b; }
 }
 
-::-webkit-scrollbar { width: 6px; height: 6px; }
+@layer utilities {
+  .num { font-variant-numeric: tabular-nums; letter-spacing: -0.01em; }
+  .scrollbar-none { scrollbar-width: none; }
+  .scrollbar-none::-webkit-scrollbar { display: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 1ms !important; transition-duration: 1ms !important; }
+}
+
+::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-track { background: transparent; }
-::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 3px; }
+::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 8px; border: 2px solid transparent; background-clip: padding-box; }
+::-webkit-scrollbar-thumb:hover { background: #94a3b8; background-clip: padding-box; border: 2px solid transparent; }
+
+/* Recharts: sin borde de foco al hacer clic en barras */
+.recharts-wrapper .recharts-surface:focus,
+.recharts-wrapper *:focus { outline: none; }

@@ -1,6 +1,6 @@
 import { useCallback } from "react";
 import { useDropzone } from "react-dropzone";
-import { Upload } from "lucide-react";
+import { Upload, FileSpreadsheet, Loader2 } from "lucide-react";
 import clsx from "clsx";
 
 interface FileDropzoneProps {
@@ -11,6 +11,7 @@ interface FileDropzoneProps {
 }
 
 export default function FileDropzone({ onFile, accept = ".xlsx,.xls", label = "Excel", loading }: FileDropzoneProps) {
+  void accept;
   const onDrop = useCallback((files: File[]) => { if (files[0]) onFile(files[0]); }, [onFile]);
   const { getRootProps, getInputProps, isDragActive } = useDropzone({
     onDrop,
@@ -23,15 +24,22 @@ export default function FileDropzone({ onFile, accept = ".xlsx,.xls", label = "E
     <div
       {...getRootProps()}
       className={clsx(
-        "border-2 border-dashed rounded-xl p-6 text-center cursor-pointer transition-colors",
-        isDragActive ? "border-brand bg-brand/5" : "border-border hover:border-brand/50",
-        loading && "opacity-50 cursor-not-allowed"
+        "border-2 border-dashed rounded-2xl p-6 text-center transition-colors",
+        isDragActive ? "border-brand bg-brand-50" : "border-border bg-white hover:border-brand-300 hover:bg-brand-50/40",
+        loading ? "opacity-60 cursor-wait" : "cursor-pointer"
       )}
     >
       <input {...getInputProps()} />
-      <Upload size={24} className="mx-auto mb-2 text-muted" />
-      <p className="text-sm font-medium text-ink">{loading ? "Procesando..." : `Subir ${label}`}</p>
-      <p className="text-xs text-muted mt-1">{isDragActive ? "Soltá el archivo aquí" : "Arrastrá o hacé clic para seleccionar"}</p>
+      <span
+        className={clsx(
+          "mx-auto mb-3 w-11 h-11 rounded-xl flex items-center justify-center",
+          isDragActive ? "bg-brand text-white" : "bg-brand-50 text-brand-600"
+        )}
+      >
+        {loading ? <Loader2 size={20} className="animate-spin" /> : isDragActive ? <FileSpreadsheet size={20} /> : <Upload size={20} />}
+      </span>
+      <p className="text-sm font-semibold text-ink">{loading ? "Procesando..." : `Subir ${label}`}</p>
+      <p className="text-xs text-muted mt-1">{isDragActive ? "Soltá el archivo acá" : "Arrastrá el archivo o hacé clic para seleccionarlo (.xlsx, .xls)"}</p>
     </div>
   );
 }

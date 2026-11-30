@@ -9,6 +9,7 @@ import Facturacion from "./pages/Facturacion";
 import CuentasCorrientes from "./pages/CuentasCorrientes";
 import Composicion from "./pages/Composicion";
 import Clientes from "./pages/Clientes";
+import Cobranzas from "./pages/Cobranzas";
 import Admin from "./pages/Admin";
 import Setup from "./pages/Setup";
 
@@ -38,6 +39,7 @@ export default function App() {
                   <Route path="/facturacion" element={<Facturacion />} />
                   <Route path="/cc" element={<CuentasCorrientes />} />
                   <Route path="/composicion" element={<Composicion />} />
+                  <Route path="/cobranzas" element={<Cobranzas />} />
                   <Route path="/clientes" element={<Clientes />} />
                   {isAdmin && <Route path="/admin" element={<Admin />} />}
                   <Route path="*" element={<Navigate to="/facturacion" replace />} />
